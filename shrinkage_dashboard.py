@@ -426,13 +426,12 @@ st.markdown("---")
 # ---------------------------------------------------
 st.subheader("🧮 Overall Count Breakdown")
 st.caption("Starts from Active Headcount (advisor-days where Active Status = Active), then splits it into "
-           "Rostered / Week Off and Present / Absent. Absent = active and Attendance Count = 0, irrespective of roster. "
+           "Rostered / Week Off and Present / Absent. Absent (UPL) = Rostered − Present. "
            "Shrinkage % = (Rostered − Present) ÷ Rostered.")
 
 ACTIVE_VALUE = "active"     # matches Active Status == "Active" (case-insensitive; "Inactive" is excluded)
 
-COUNT_COLS = ["Rostered", "Week Off", "Present", "Absent (Attendance = 0)",
-              "Present (Not Rostered)"]
+COUNT_COLS = ["Rostered", "Week Off", "Present", "Present (Not Rostered)"]
 
 cnt_df = filtered.copy()
 if "Active Status" in cnt_df.columns:
@@ -441,13 +440,11 @@ else:
     _act = pd.Series(True, index=cnt_df.index)     # no Active Status column -> treat everyone as active
 _r = cnt_df["Roster Count"] > 0
 _a = cnt_df["Attendance Count"] > 0
-_zero = cnt_df["Attendance Count"] == 0
 
 cnt_df["Active Headcount"] = _act.astype(int)
 cnt_df["Rostered"] = (_act & _r).astype(int)
 cnt_df["Week Off"] = (_act & ~_r).astype(int)
 cnt_df["Present"] = (_act & _a).astype(int)
-cnt_df["Absent (Attendance = 0)"] = (_act & _zero).astype(int)
 cnt_df["Present (Not Rostered)"] = (_act & ~_r & _a).astype(int)
 
 _rostered_tot = int(cnt_df["Rostered"].sum())
@@ -459,7 +456,7 @@ with k1: card("👥 Active Headcount", f"{int(cnt_df['Active Headcount'].sum()):
 with k2: card("🗓️ Rostered", f"{_rostered_tot:,}")
 with k3: card("🛌 Week Off", f"{int(cnt_df['Week Off'].sum()):,}")
 with k4: card("✅ Present", f"{_present_tot:,}")
-with k5: card("❌ Absent (Attendance = 0)", f"{int(cnt_df['Absent (Attendance = 0)'].sum()):,}")
+with k5: card("❌ Absent (Rostered − Present)", f"{_rostered_tot - _present_tot:,}")
 with k6: card("📉 Shrinkage %", f"{cnt_shrink:.2f}%")
 
 cnt_dim = st.selectbox("Break down by:", dim_options, key="count_breakdown_dim")
@@ -472,8 +469,9 @@ by_cnt = (
     .sort_values("Active Headcount", ascending=False)
 )
 by_cnt["Shrinkage %"] = shrinkage(by_cnt["Rostered"], by_cnt["Present"])
+by_cnt["Absent (UPL)"] = by_cnt["Rostered"] - by_cnt["Present"]
 
-plot_cols = ["Active Headcount", "Rostered", "Week Off", "Present", "Absent (Attendance = 0)"]
+plot_cols = ["Active Headcount", "Rostered", "Week Off", "Present", "Absent (UPL)"]
 cnt_long = by_cnt.melt(id_vars=cnt_dim, value_vars=plot_cols, var_name="Category", value_name="Count")
 
 fig_cnt = px.bar(
@@ -484,7 +482,7 @@ fig_cnt = px.bar(
         "Rostered": "#5b5ef7",
         "Week Off": "#8d92b8",
         "Present": "#38d9a9",
-        "Absent (Attendance = 0)": "#ff6b6b",
+        "Absent (UPL)": "#ff6b6b",
     },
 )
 fig_cnt.update_traces(texttemplate="%{text:,.0f}", textposition="outside", cliponaxis=False)
@@ -800,6 +798,36 @@ else:
     ]
     st.markdown("<br>" + "".join(f"<div style='margin:4px 0;'>• {_html.escape(x)}</div>" for x in notes),
                 unsafe_allow_html=True)
+
+# ----- UPL advisor list -----
+st.markdown("#### 🚨 UPL Advisor List")
+st.caption("Advisors who were Active and Rostered but not Present (Attendance Count = 0) in the selected dates.")
+
+_upl_mask = _cs_act & _cs_r & ~(cs["Attendance Count"] > 0)
+upl_src = cs[_upl_mask].copy()
+
+if upl_src.empty:
+    st.success("No UPL advisors in the current selection 🎉")
+else:
+    _attr = [c for c in ["Name", "TL", "CM", "POD Leader", "Location"] if c in upl_src.columns]
+    _keys = (["EMP ID"] + _attr) if "EMP ID" in upl_src.columns else _attr
+
+    upl_list = (
+        upl_src.sort_values("Date")
+        .groupby(_keys, dropna=False)
+        .agg(**{
+            "UPL Days": ("Date", "count"),
+            "UPL Dates": ("Date", lambda s: ", ".join(s.dt.strftime("%d %b"))),
+        })
+        .reset_index()
+        .sort_values(["UPL Days", "Name"] if "Name" in _keys else ["UPL Days"],
+                     ascending=[False, True] if "Name" in _keys else [False])
+    )
+
+    st.caption(f"{len(upl_list):,} advisors · {int(upl_list['UPL Days'].sum()):,} UPL advisor-days")
+    st.dataframe(upl_list, use_container_width=True, hide_index=True)
+    st.download_button("⬇️ Download UPL Advisor List CSV", upl_list.to_csv(index=False),
+                       "upl_advisor_list.csv", "text/csv", key="dl_upl_list")
 
 st.markdown("---")
 
