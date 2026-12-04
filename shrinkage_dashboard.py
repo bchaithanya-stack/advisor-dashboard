@@ -801,7 +801,9 @@ else:
 
 # ----- UPL advisor list -----
 st.markdown("#### 🚨 UPL Advisor List")
-st.caption("Advisors who were Active and Rostered but not Present (Attendance Count = 0) in the selected dates.")
+st.caption("Advisors who were Active and Rostered but not Present (Attendance Count = 0) in the selected dates. "
+           "Roster Status and Attendance Status are taken from the source tab, one value per UPL date "
+           "in the same order as UPL Dates.")
 
 _upl_mask = _cs_act & _cs_r & ~(cs["Attendance Count"] > 0)
 upl_src = cs[_upl_mask].copy()
@@ -812,13 +814,19 @@ else:
     _attr = [c for c in ["Name", "TL", "CM", "POD Leader", "Location"] if c in upl_src.columns]
     _keys = (["EMP ID"] + _attr) if "EMP ID" in upl_src.columns else _attr
 
+    _agg = {
+        "UPL Days": ("Date", "count"),
+        "UPL Dates": ("Date", lambda s: ", ".join(s.dt.strftime("%d %b"))),
+    }
+    for _c in ["Roster Status", "Attendance Status"]:
+        if _c in upl_src.columns:
+            upl_src[_c] = upl_src[_c].astype(str).str.strip().replace("", "-")
+            _agg[_c] = (_c, lambda s: ", ".join(s))
+
     upl_list = (
         upl_src.sort_values("Date")
         .groupby(_keys, dropna=False)
-        .agg(**{
-            "UPL Days": ("Date", "count"),
-            "UPL Dates": ("Date", lambda s: ", ".join(s.dt.strftime("%d %b"))),
-        })
+        .agg(**_agg)
         .reset_index()
         .sort_values(["UPL Days", "Name"] if "Name" in _keys else ["UPL Days"],
                      ascending=[False, True] if "Name" in _keys else [False])
