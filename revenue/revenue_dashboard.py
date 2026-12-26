@@ -2,7 +2,6 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import hashlib
-import hmac
 import logging
 import re
 import time
@@ -15,8 +14,8 @@ from google.oauth2 import service_account
 # Keep them out of GitHub. The API scope and all requested ranges are read-only.
 SOURCE_FINGERPRINT='e6b9b071fc8d3fa997dd52e2ec9778097b150387617d00ea765f22b82c1a6333'
 SCOPE=['https://www.googleapis.com/auth/spreadsheets.readonly']
-RANGES=["'Target'!"+x for x in ('A2:BA2','B3:C','J3:J','L3:L','T3:T','X3:Y','AA3:AA','AC3:AC','BA3:BA','P3:P')]
-HEADERS={1:'Lender',2:'Bucket',9:'VP/Director',11:'Commercial Base',19:'Min Target Commercials',23:'Min Expected Revenue',24:'Min DRR Based Revenue',26:'No of Advisors',28:'Cost',52:'Current Revenue'}
+RANGES=["'Target'!"+x for x in ('A2:BA2','B3:C','J3:J','L3:L','T3:T','X3:Y','AA3:AA','AC3:AC','P3:P')]
+HEADERS={1:'Lender',2:'Bucket',9:'VP/Director',11:'Commercial Base',19:'Min Target Commercials',23:'Min Expected Revenue',24:'Min DRR Based Revenue',26:'No of Advisors',28:'Cost'}
 FORMULA_RANGES=["'Target'!R3:R", "'Target'!T3:T", "'Target'!X3:X"]
 TEXT_COLS=['Bucket','Lender','POD']
 
@@ -60,12 +59,12 @@ def parse(blocks, formulas):
         if not row or not str(row[0]).strip(): continue
         def at(j,k=0):
             return cols[j][i][k] if len(cols[j])>i and len(cols[j][i])>k else None
-        records.append([str(row[0]).strip(),str(at(0,1) or 'Unassigned'),str(at(1) or 'Unassigned'),at(2),at(3),at(4),at(4,1),at(5),at(6),at(7),at(8),linear(i)])
+        records.append([str(row[0]).strip(),str(at(0,1) or 'Unassigned'),str(at(1) or 'Unassigned'),at(2),at(3),at(4),at(4,1),at(5),at(6),at(7),linear(i)])
     if not records: raise ValueError('No allocations')
-    df=pd.DataFrame(records,columns=['Lender','Bucket','POD','Base','Rate','Target','Forecast','Allocated FTE','Cost','Current','Commitment','Linear'])
+    df=pd.DataFrame(records,columns=['Lender','Bucket','POD','Base','Rate','Target','Forecast','Allocated FTE','Cost','Commitment','Linear'])
     for col in df.columns[3:-1]:
         df[col]=pd.to_numeric(df[col],errors='coerce')
-    if any(df[k].isna().all() for k in ['Target','Forecast','Current']): raise ValueError('Revenue unavailable')
+    if any(df[k].isna().all() for k in ['Target','Forecast']): raise ValueError('Revenue unavailable')
     df['At risk']=(df.Target-df.Forecast).clip(lower=0)
     eligible=df.Linear & (df.Commitment>0) & (df.Commitment<=1) & (df.Target>0) & df.Cost.notna() & (df.Cost>=0)
     df['Break-even slope']=(df.Target/df.Commitment).where(eligible)
@@ -79,12 +78,10 @@ def stats(d):
     s=d.sum(numeric_only=True,min_count=1).to_dict()
     a=s['Allocated FTE']; f=s['Forecast']
     fm=d[(d['Allocated FTE']>0)&d.Forecast.notna()]
-    cm=d[(d['Allocated FTE']>0)&d.Current.notna()]
     fp=div(fm.Forecast.sum(min_count=1),fm['Allocated FTE'].sum(min_count=1))
-    cp=div(cm.Current.sum(min_count=1),cm['Allocated FTE'].sum(min_count=1))
     need=div(s['Target'],fp)
-    return {'Target':s['Target'],'Current':s['Current'],'Forecast':f,'Forecast %':100*div(f,s['Target']),
-            'At risk':s['At risk'],'Net gap':s['Target']-f,'Current / FTE':cp,'Forecast / FTE':fp,
+    return {'Target':s['Target'],'Forecast':f,'Forecast %':100*div(f,s['Target']),
+            'At risk':s['At risk'],'Net gap':s['Target']-f,'Forecast / FTE':fp,
             'Break-even %':100*div(s['Break-even cost'],s['Break-even slope']),
             'Allocated FTE':a,'Required FTE':need,'FTE gap':need-a,'Cost':s['Cost'],'Forecast profit':f-s['Cost']}
 
@@ -100,25 +97,12 @@ try:
     checks={
         'revenue_dashboard_enabled = true': bool(st.secrets.get('revenue_dashboard_enabled',False)),
         'revenue_sheet_id': 'revenue_sheet_id' in st.secrets,
-        '[gcp_service_account]': 'gcp_service_account' in st.secrets,
-        'revenue_dashboard_password (16+ characters)': len(str(st.secrets.get('revenue_dashboard_password','')))>=16}
+        '[gcp_service_account]': 'gcp_service_account' in st.secrets}
 except (FileNotFoundError, KeyError):
     checks={'secrets.toml file': False}
 missing=[k for k,ok in checks.items() if not ok]
 if missing:
     st.info("Dashboard access not configured. No source data is loaded. Missing: "+', '.join(missing))
-    st.stop()
-
-password=str(st.secrets.get("revenue_dashboard_password",""))
-if not st.session_state.get("revenue_authorized",False):
-    with st.form("revenue_access"):
-        entered=st.text_input("Revenue dashboard password",type="password")
-        submit=st.form_submit_button("Sign in")
-    if submit:
-        if hmac.compare_digest(entered.encode("utf-8"),password.encode("utf-8")):
-            st.session_state.revenue_authorized=True
-            st.rerun()
-        st.error("Incorrect password.")
     st.stop()
 
 state=st.session_state
@@ -164,16 +148,16 @@ def dashboard():
     s=stats(d)
     def cards(items):
         for c,(label,val) in zip(st.columns(len(items)),items): c.metric(label,val)
-    cards([('Minimum target',money(s['Target'])),('Current revenue',money(s['Current'])),('Month-end forecast',money(s['Forecast'])),('Forecast achievement',num(s['Forecast %'],'%'))])
+    cards([('Minimum target',money(s['Target'])),('Month-end forecast',money(s['Forecast'])),('Forecast achievement',num(s['Forecast %'],'%'))])
     cards([('Gross revenue at risk',money(s['At risk'])),('Net gap after offsets',money(s['Net gap'])),('Allocated cost',money(s['Cost'])),('Forecast profit',money(s['Forecast profit']))])
     def grouped(k):
         return pd.DataFrame([{k:name,**stats(v)} for name,v in d.groupby(k)])
     l,r=st.columns(2)
     with l.container(border=True):
-        st.subheader('Target vs revenue')
+        st.subheader('Target vs forecast')
         group=st.radio('Compare by',['POD','Lender'],horizontal=True)
         g=grouped(group).nlargest(10,'Target').set_index(group)
-        st.bar_chart(g[['Target','Forecast','Current']]/1e5,stack=False,color=['#203c58','#13988c','#86c9c7'],y_label='₹ lakh',height=270)
+        st.bar_chart(g[['Target','Forecast']]/1e5,stack=False,color=['#203c58','#13988c'],y_label='₹ lakh',height=270)
         st.caption('Up to 10 largest targets in this selection.')
     with r.container(border=True):
         st.subheader('Largest bucket shortfalls')
@@ -186,11 +170,10 @@ def dashboard():
             amount.write(money(row['At risk']))
             st.progress(float(row['At risk']/top['At risk'].max()))
     st.subheader('Advisor productivity and staffing')
-    cards([('Current revenue / advisor',money(s['Current / FTE'])),('Forecast / advisor',money(s['Forecast / FTE'])),('Est. break-even (eligible rows)',num(s['Break-even %'],'%')),('Estimated FTE gap',num(s['FTE gap'],'',1))])
+    cards([('Forecast / advisor',money(s['Forecast / FTE'])),('Est. break-even (eligible rows)',num(s['Break-even %'],'%')),('Estimated FTE gap',num(s['FTE gap'],'',1))])
     valid=d['Break-even slope'].notna().sum()
     st.info(f"Allocated capacity  ·  {num(s['Allocated FTE'],'',1)} FTE     |     Estimated requirement  ·  {num(s['Required FTE'],'',1)} FTE at forecast productivity     |     Break-even coverage  ·  {valid} of {len(d)} rows; excludes non-linear payout structures")
-    low=(d.Current>d.Forecast).sum()
-    st.caption(f"{len(d)} allocations · {d.Target.isna().sum()} missing targets · {d['Allocated FTE'].isna().sum()} missing FTE · {d.Current.isna().sum()} missing current revenue · {d.Forecast.isna().sum()} missing forecasts · {low} forecasts below current revenue. Source forecasts are preserved.")
+    st.caption(f"{len(d)} allocations · {d.Target.isna().sum()} missing targets · {d['Allocated FTE'].isna().sum()} missing FTE · {d.Forecast.isna().sum()} missing forecasts. Source forecasts are preserved.")
     st.subheader('Portfolio breakdown')
     a,b=st.columns(2)
     k=a.selectbox('Detail level',TEXT_COLS)
@@ -208,7 +191,7 @@ def dashboard():
         csv[col]=csv[col].map(lambda v:"'"+v if str(v).lstrip().startswith(('=','+','-','@')) else v)
     st.download_button('Export filtered CSV',csv.to_csv(index=False).encode('utf-8-sig'),'Revenue_'+k+'.csv','text/csv',on_click='ignore')
     with st.expander('Calculations and limitations'):
-        st.write('Target X, forecast Y, current BA, allocated cost AC and advisor equivalents AA come from Target. Totals exclude missing values. Net gap equals target less forecast. Gross risk sums positive gaps by row. Forecast profit subtracts allocated cost only.')
+        st.write('Target X, forecast Y, allocated cost AC and advisor equivalents AA come from Target. Totals exclude missing values. Net gap equals target less forecast. Gross risk sums positive gaps by row. Forecast profit subtracts allocated cost only.')
         st.write('Revenue per advisor uses matched records with positive allocated FTE and known revenue. Required FTE divides the target by forecast revenue per FTE for the selection. This assumes productivity stays constant. Allocated capacity can differ from attendance. Staffing estimates are planning scenarios.')
         st.write('Break-even is an estimated common commitment percentage for rows with recognized linear fixed-rate target formulas: sum eligible cost divided by sum minimum target revenue / commitment. It excludes variable slab rates, fixed payments, unknown formulas and missing values. This is not an exact portfolio-wide efficiency; per-bucket units may differ.')
 
