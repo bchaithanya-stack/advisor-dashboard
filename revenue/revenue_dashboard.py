@@ -1,9 +1,11 @@
 """Revenue dashboard — deploy as revenue_dashboard.py in a private Streamlit app."""
 from datetime import datetime
 from zoneinfo import ZoneInfo
-import hmac
-import re
 import hashlib
+import hmac
+import logging
+import re
+import time
 import pandas as pd
 import streamlit as st
 from google.auth.transport.requests import AuthorizedSession
@@ -15,8 +17,8 @@ SOURCE_FINGERPRINT='e6b9b071fc8d3fa997dd52e2ec9778097b150387617d00ea765f22b82c1a
 SCOPE=['https://www.googleapis.com/auth/spreadsheets.readonly']
 RANGES=["'Target'!"+x for x in ('A2:BA2','B3:C','J3:J','L3:L','T3:T','X3:Y','AA3:AA','AC3:AC','BA3:BA','P3:P')]
 HEADERS={1:'Lender',2:'Bucket',9:'VP/Director',11:'Commercial Base',19:'Min Target Commercials',23:'Min Expected Revenue',24:'Min DRR Based Revenue',26:'No of Advisors',28:'Cost',52:'Current Revenue'}
-
 FORMULA_RANGES=["'Target'!R3:R", "'Target'!T3:T", "'Target'!X3:X"]
+TEXT_COLS=['Bucket','Lender','POD']
 
 def fetch():
     sheet_id = str(st.secrets["revenue_sheet_id"]).strip()
@@ -24,14 +26,13 @@ def fetch():
         raise ValueError("Invalid spreadsheet ID")
     url = f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values:batchGet"
     creds = service_account.Credentials.from_service_account_info(
-        dict(st.secrets["gcp_service_account"]), scopes=SCOPE
-    )
+        dict(st.secrets["gcp_service_account"]), scopes=SCOPE)
     with AuthorizedSession(creds) as session:
-        res = session.get(url, params={"ranges": RANGES, "valueRenderOption":"UNFORMATTED_VALUE"}, timeout=(8,25))
+        res = session.get(url, params={"ranges":RANGES,"valueRenderOption":"UNFORMATTED_VALUE"}, timeout=(8,25))
         res.raise_for_status()
-        formulas=session.get(url, params={"ranges":FORMULA_RANGES,"valueRenderOption":"FORMULA"},timeout=(8,25))
+        formulas = session.get(url, params={"ranges":FORMULA_RANGES,"valueRenderOption":"FORMULA"}, timeout=(8,25))
         formulas.raise_for_status()
-        return parse(res.json()["valueRanges"],formulas.json()["valueRanges"])
+        return parse(res.json()["valueRanges"], formulas.json()["valueRanges"])
 
 def parse(blocks, formulas):
     if len(formulas)!=len(FORMULA_RANGES): raise ValueError("Incomplete formula response")
@@ -48,8 +49,12 @@ def parse(blocks, formulas):
         return r in allowed_r and x in allowed_x and isinstance(t,(int,float)) and t>0
     if len(blocks)!=len(RANGES): raise ValueError('Incomplete response')
     h,*cols=[b.get('values',[]) for b in blocks]
-    if not h or any(len(h[0])<=i or str(h[0][i]).strip()!=name for i,name in HEADERS.items()):
-        raise ValueError('Target headers changed')
+    head=h[0] if h else []
+    wrong=[]
+    for i,name in HEADERS.items():
+        found=str(head[i]).strip() if i<len(head) else ''
+        if found!=name: wrong.append(f"column {i+1}: expected '{name}', found '{found}'")
+    if wrong: raise ValueError('Target headers changed: '+'; '.join(wrong))
     records=[]
     for i,row in enumerate(cols[0]):
         if not row or not str(row[0]).strip(): continue
@@ -72,64 +77,70 @@ def div(x,y):
 
 def stats(d):
     s=d.sum(numeric_only=True,min_count=1).to_dict()
-    a=s['Allocated FTE']
-    f=s['Forecast']
-    forecast_match=d[(d['Allocated FTE']>0)&d.Forecast.notna()]
-    current_match=d[(d['Allocated FTE']>0)&d.Current.notna()]
-    forecast_productivity=div(forecast_match.Forecast.sum(min_count=1),forecast_match['Allocated FTE'].sum(min_count=1))
-    current_productivity=div(current_match.Current.sum(min_count=1),current_match['Allocated FTE'].sum(min_count=1))
-    need=div(s['Target'],forecast_productivity)
+    a=s['Allocated FTE']; f=s['Forecast']
+    fm=d[(d['Allocated FTE']>0)&d.Forecast.notna()]
+    cm=d[(d['Allocated FTE']>0)&d.Current.notna()]
+    fp=div(fm.Forecast.sum(min_count=1),fm['Allocated FTE'].sum(min_count=1))
+    cp=div(cm.Current.sum(min_count=1),cm['Allocated FTE'].sum(min_count=1))
+    need=div(s['Target'],fp)
     return {'Target':s['Target'],'Current':s['Current'],'Forecast':f,'Forecast %':100*div(f,s['Target']),
-            'At risk':s['At risk'],'Net gap':s['Target']-f,'Current / FTE':current_productivity,
-            'Forecast / FTE':forecast_productivity,'Break-even %':100*div(s['Break-even cost'],s['Break-even slope']),
+            'At risk':s['At risk'],'Net gap':s['Target']-f,'Current / FTE':cp,'Forecast / FTE':fp,
+            'Break-even %':100*div(s['Break-even cost'],s['Break-even slope']),
             'Allocated FTE':a,'Required FTE':need,'FTE gap':need-a,'Cost':s['Cost'],'Forecast profit':f-s['Cost']}
 
 st.set_page_config(page_title='Revenue Dashboard',layout='wide')
 st.markdown("""<style>.block-container{padding-top:3rem;max-width:1550px}
 [data-testid=stMetric]{background:white;border:1px solid #dce5ec;padding:15px;border-radius:14px}
-[data-testid=stMetricValue]{font-size:clamp(20px,2vw,30px);font-weight:650}
+[data-testid=stMetricValue]{font-size:clamp(20px,2vw,30px);font-weight:650;color:#14263a}
 [data-testid=stMetricLabel]{color:#46627b}
 </style>""",unsafe_allow_html=True)
-# This module is a separate entry point. Configure private hosting.
-# If private hosting is not available, do not deploy this dashboard publicly.
+
+# Configure private hosting. If unavailable, do not deploy this dashboard publicly.
 try:
-    configured = bool(st.secrets.get('revenue_dashboard_enabled', False)) and 'revenue_sheet_id' in st.secrets and 'gcp_service_account' in st.secrets and len(str(st.secrets.get('revenue_dashboard_password',''))) >= 16
+    checks={
+        'revenue_dashboard_enabled = true': bool(st.secrets.get('revenue_dashboard_enabled',False)),
+        'revenue_sheet_id': 'revenue_sheet_id' in st.secrets,
+        '[gcp_service_account]': 'gcp_service_account' in st.secrets,
+        'revenue_dashboard_password (16+ characters)': len(str(st.secrets.get('revenue_dashboard_password','')))>=16}
 except (FileNotFoundError, KeyError):
-    configured = False
-if not configured:
-    st.info("Dashboard access not configured. No source data is loaded.")
+    checks={'secrets.toml file': False}
+missing=[k for k,ok in checks.items() if not ok]
+if missing:
+    st.info("Dashboard access not configured. No source data is loaded. Missing: "+', '.join(missing))
     st.stop()
 
-# Optional extra access check for approved private deployments.
-password = str(st.secrets.get("revenue_dashboard_password", ""))
-if not st.session_state.get("revenue_authorized", False):
+password=str(st.secrets.get("revenue_dashboard_password",""))
+if not st.session_state.get("revenue_authorized",False):
     with st.form("revenue_access"):
-        entered = st.text_input("Revenue dashboard password", type="password")
-        submit = st.form_submit_button("Sign in")
+        entered=st.text_input("Revenue dashboard password",type="password")
+        submit=st.form_submit_button("Sign in")
     if submit:
-        if hmac.compare_digest(entered.encode("utf-8"), password.encode("utf-8")):
-            st.session_state.revenue_authorized = True
+        if hmac.compare_digest(entered.encode("utf-8"),password.encode("utf-8")):
+            st.session_state.revenue_authorized=True
             st.rerun()
         st.error("Incorrect password.")
     st.stop()
 
 state=st.session_state
 def money(x):
-    if pd.isna(x):return '—'
+    if pd.isna(x): return '—'
     v=abs(x)
     return ('−' if x<0 else '')+'₹'+(f'{v/1e7:.2f} Cr' if v>=1e7 else f'{v/1e5:.2f} L' if v>=1e5 else f'{v:,.0f}')
 def num(x,suffix='',digits=2):
     return '—' if pd.isna(x) else f'{x:,.{digits}f}'+suffix
+
 def update():
     try:
-        fresh=fetch()
-        state.data=fresh
+        state.data=fetch()
         state.updated=datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%d %b %Y · %H:%M:%S IST')
         state.problem=''
     except Exception as exc:
+        logging.exception('Dashboard refresh failed')
         status=getattr(getattr(exc,'response',None),'status_code',None)
-        state.problem={403:'Check Google Sheets API access and viewer permission.',404:'Check access to the source spreadsheet.',429:'Google quota reached. The next cycle will retry.'}.get(status,'Check Google authorization, network and Target row 2 headers. Verify private Streamlit secrets.')
-        state.problem+=' ('+type(exc).__name__+')'
+        known={403:'Check Google Sheets API access and viewer permission.',
+               404:'Check access to the source spreadsheet.',
+               429:'Google quota reached. The next cycle will retry.'}
+        state.problem=f'{known.get(status,str(exc))} ({type(exc).__name__})'
 
 @st.fragment(run_every=300)
 def dashboard():
@@ -137,24 +148,22 @@ def dashboard():
     title.caption('REVENUE PLANNING    /    COLLECTIONS')
     title.title('Revenue dashboard')
     manual=btn.button('Refresh now',type='primary',use_container_width=True)
-    # Fragment widget interactions use the current snapshot. Timer reruns refresh it.
-    import time
-    due='attempt' not in state or time.monotonic()-state.attempt>=295
-    if manual or due: state.attempt=time.monotonic()
-    if manual or due: update()
+    if manual or 'attempt' not in state or time.monotonic()-state.attempt>=295:
+        state.attempt=time.monotonic()
+        update()
     if state.get('problem'):
         st.warning(('Showing last successful data. ' if 'data' in state else 'No live data. ')+state.problem)
-    if 'data' not in state:return
+    if 'data' not in state: return
     src=state.data
     st.caption(f"Last successful read · {state.updated}   |   Every 5 minutes while open")
     left,right=st.columns(2)
     pod=left.selectbox('POD leader',['All PODs']+sorted(src.POD.unique()))
     d=src if pod=='All PODs' else src[src.POD==pod]
     lender=right.selectbox('Lender',['All lenders']+sorted(d.Lender.unique()))
-    if lender!='All lenders':d=d[d.Lender==lender]
+    if lender!='All lenders': d=d[d.Lender==lender]
     s=stats(d)
     def cards(items):
-        for c,(label,val) in zip(st.columns(len(items)),items):c.metric(label,val)
+        for c,(label,val) in zip(st.columns(len(items)),items): c.metric(label,val)
     cards([('Minimum target',money(s['Target'])),('Current revenue',money(s['Current'])),('Month-end forecast',money(s['Forecast'])),('Forecast achievement',num(s['Forecast %'],'%'))])
     cards([('Gross revenue at risk',money(s['At risk'])),('Net gap after offsets',money(s['Net gap'])),('Allocated cost',money(s['Cost'])),('Forecast profit',money(s['Forecast profit']))])
     def grouped(k):
@@ -170,10 +179,10 @@ def dashboard():
         st.subheader('Largest bucket shortfalls')
         st.caption('Gross revenue at risk before other buckets offset losses')
         top=d[d['At risk']>0].nlargest(5,'At risk')
-        if top.empty:st.info('No positive gaps in the available figures.')
+        if top.empty: st.info('No positive gaps in the available figures.')
         for _,row in top.iterrows():
             label,amount=st.columns([3,1])
-            label.write(row.Bucket)
+            label.write(f"{row.Lender} · {row.Bucket}")
             amount.write(money(row['At risk']))
             st.progress(float(row['At risk']/top['At risk'].max()))
     st.subheader('Advisor productivity and staffing')
@@ -184,21 +193,23 @@ def dashboard():
     st.caption(f"{len(d)} allocations · {d.Target.isna().sum()} missing targets · {d['Allocated FTE'].isna().sum()} missing FTE · {d.Current.isna().sum()} missing current revenue · {d.Forecast.isna().sum()} missing forecasts · {low} forecasts below current revenue. Source forecasts are preserved.")
     st.subheader('Portfolio breakdown')
     a,b=st.columns(2)
-    k=a.selectbox('Detail level',['Bucket','Lender','POD'])
+    k=a.selectbox('Detail level',TEXT_COLS)
     q=b.text_input('Search results')
     if k=='Bucket':
         out=pd.DataFrame([{'Bucket':v.Bucket.iloc[0],'Lender':v.Lender.iloc[0],'POD':v.POD.iloc[0],**stats(v)} for _,v in d.groupby(level=0)])
     else: out=grouped(k)
-    if q:out=out[out.select_dtypes('object').apply(lambda x:x.str.contains(q,case=False,regex=False)).any(axis=1)]
+    text=[c for c in TEXT_COLS if c in out.columns]
+    if q: out=out[out[text].apply(lambda x:x.str.contains(q,case=False,regex=False)).any(axis=1)]
     out=out.sort_values('At risk',ascending=False).round(2)
     st.caption('Amounts in rupees. Positive gaps indicate shortfalls. Search applies to this table and its export.')
     st.dataframe(out,hide_index=True,use_container_width=True,height=420)
     csv=out.copy()
-    for col in csv.select_dtypes('object'):
-        csv[col]=csv[col].map(lambda v:"'"+v if v.lstrip().startswith(('=','+','-','@')) else v)
+    for col in text:
+        csv[col]=csv[col].map(lambda v:"'"+v if str(v).lstrip().startswith(('=','+','-','@')) else v)
     st.download_button('Export filtered CSV',csv.to_csv(index=False).encode('utf-8-sig'),'Revenue_'+k+'.csv','text/csv',on_click='ignore')
     with st.expander('Calculations and limitations'):
         st.write('Target X, forecast Y, current BA, allocated cost AC and advisor equivalents AA come from Target. Totals exclude missing values. Net gap equals target less forecast. Gross risk sums positive gaps by row. Forecast profit subtracts allocated cost only.')
         st.write('Revenue per advisor uses matched records with positive allocated FTE and known revenue. Required FTE divides the target by forecast revenue per FTE for the selection. This assumes productivity stays constant. Allocated capacity can differ from attendance. Staffing estimates are planning scenarios.')
         st.write('Break-even is an estimated common commitment percentage for rows with recognized linear fixed-rate target formulas: sum eligible cost divided by sum minimum target revenue / commitment. It excludes variable slab rates, fixed payments, unknown formulas and missing values. This is not an exact portfolio-wide efficiency; per-bucket units may differ.')
+
 dashboard()
