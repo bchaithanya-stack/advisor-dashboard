@@ -2,7 +2,6 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import hashlib
-import logging
 import re
 import time
 import pandas as pd
@@ -14,76 +13,93 @@ from google.oauth2 import service_account
 # Keep them out of GitHub. The API scope and all requested ranges are read-only.
 SOURCE_FINGERPRINT='e6b9b071fc8d3fa997dd52e2ec9778097b150387617d00ea765f22b82c1a6333'
 SCOPE=['https://www.googleapis.com/auth/spreadsheets.readonly']
-RANGES=["'Target'!"+x for x in ('A2:BA2','B3:C','J3:J','L3:L','T3:T','X3:Y','AA3:AA','AC3:AC','P3:P')]
-HEADERS={1:'Lender',2:'Bucket',9:'VP/Director',11:'Commercial Base',19:'Min Target Commercials',23:'Min Expected Revenue',24:'Min DRR Based Revenue',26:'No of Advisors',28:'Cost'}
-FORMULA_RANGES=["'Target'!R3:R", "'Target'!T3:T", "'Target'!X3:X"]
+# Resolve columns by their exact row-2 headers so inserted columns do not silently change metrics.
+FIELDS={'Lender':'Lender','Bucket':'Bucket','POD':'VP/Director','Base':'Commercial Base',
+        'Rate':'Min Target Commercials','Target':'Min Expected Revenue','Forecast':'Min DRR Based Revenue',
+        'Allocated FTE':'No of Advisors','Advisor Cost':'Cost','Current':'Current Revenue',
+        'Finance Cost':'Finance Total Cost (Allocated)','Commitment':'POD Min. Committment %',
+        'Commercial':'Current Commercials'}
+FORMULA_FIELDS=['POD Target','Min Target Commercials','Min Expected Revenue']
 TEXT_COLS=['Bucket','Lender','POD']
-
+def letter(n):
+    out=''
+    while n:
+        n,r=divmod(n-1,26);out=chr(65+r)+out
+    return out
+def schema(head):
+    names=[str(x).strip() for x in head]
+    keys=set(FIELDS.values())|set(FORMULA_FIELDS)
+    if any(names.count(k)!=1 for k in keys):
+        raise ValueError('Required Target header missing or duplicated')
+    return {k:letter(names.index(k)+1) for k in keys}
 def fetch():
-    sheet_id = str(st.secrets["revenue_sheet_id"]).strip()
-    if hashlib.sha256(sheet_id.encode()).hexdigest() != SOURCE_FINGERPRINT:
-        raise ValueError("Invalid spreadsheet ID")
-    url = f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values:batchGet"
-    creds = service_account.Credentials.from_service_account_info(
-        dict(st.secrets["gcp_service_account"]), scopes=SCOPE)
+    sheet_id=str(st.secrets['revenue_sheet_id']).strip()
+    if hashlib.sha256(sheet_id.encode()).hexdigest()!=SOURCE_FINGERPRINT:raise ValueError('Invalid source')
+    url=f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values:batchGet"
+    creds=service_account.Credentials.from_service_account_info(dict(st.secrets['gcp_service_account']),scopes=SCOPE)
     with AuthorizedSession(creds) as session:
-        res = session.get(url, params={"ranges":RANGES,"valueRenderOption":"UNFORMATTED_VALUE"}, timeout=(8,25))
-        res.raise_for_status()
-        formulas = session.get(url, params={"ranges":FORMULA_RANGES,"valueRenderOption":"FORMULA"}, timeout=(8,25))
-        formulas.raise_for_status()
-        return parse(res.json()["valueRanges"], formulas.json()["valueRanges"])
-
-def parse(blocks, formulas):
-    if len(formulas)!=len(FORMULA_RANGES): raise ValueError("Incomplete formula response")
-    fcols=[b.get("values",[]) for b in formulas]
-    def f_at(j,i):
-        return fcols[j][i][0] if len(fcols[j])>i and fcols[j][i] else None
-    def normalize(v): return re.sub(r"\s+","",str(v or "")).upper()
+        def read(ranges,mode='UNFORMATTED_VALUE'):
+            r=session.get(url,params={'ranges':ranges,'valueRenderOption':mode},timeout=(8,25))
+            r.raise_for_status()
+            return r.json()['valueRanges']
+        head=read(["'Target'!2:2"])[0].get('values',[[]])[0]
+        cols=schema(head)
+        ranges=["'Target'!"+cols[k]+'3:'+cols[k] for k in FIELDS.values()]
+        franges=["'Target'!"+cols[k]+'3:'+cols[k] for k in FORMULA_FIELDS]
+        return parse(read(ranges),read(franges,'FORMULA'),cols)
+def parse(blocks,formulas,cols):
+    if len(blocks)!=len(FIELDS) or len(formulas)!=3:raise ValueError('Incomplete source')
+    data=[b.get('values',[]) for b in blocks];fcols=[b.get('values',[]) for b in formulas]
+    def at(j,i,arr=data):return arr[j][i][0] if len(arr[j])>i and arr[j][i] else None
+    def norm(v):return re.sub(r'\s+','',str(v or '')).upper()
     def linear(i):
         n=i+3
-        r=normalize(f_at(0,i)); t=f_at(1,i); x=normalize(f_at(2,i))
-        # Only recognized fixed-rate formulas; exclude slabs, bonuses and fixed payouts.
-        allowed_r={f"=P{n}*L{n}",f"=L{n}*P{n}",f"=P{n}*L{n}*90%",f"=E{n}*P{n}",f"=D{n}*P{n}"}
-        allowed_x={f"=IFERROR(T{n}*R{n},0)",f"=IFERROR(T{n}*R{n},0)*90%"}
-        return r in allowed_r and x in allowed_x and isinstance(t,(int,float)) and t>0
-    if len(blocks)!=len(RANGES): raise ValueError('Incomplete response')
-    h,*cols=[b.get('values',[]) for b in blocks]
-    head=h[0] if h else []
-    wrong=[]
-    for i,name in HEADERS.items():
-        found=str(head[i]).strip() if i<len(head) else ''
-        if found!=name: wrong.append(f"column {i+1}: expected '{name}', found '{found}'")
-    if wrong: raise ValueError('Target headers changed: '+'; '.join(wrong))
-    records=[]
-    for i,row in enumerate(cols[0]):
-        if not row or not str(row[0]).strip(): continue
-        def at(j,k=0):
-            return cols[j][i][k] if len(cols[j])>i and len(cols[j][i])>k else None
-        records.append([str(row[0]).strip(),str(at(0,1) or 'Unassigned'),str(at(1) or 'Unassigned'),at(2),at(3),at(4),at(4,1),at(5),at(6),at(7),linear(i)])
-    if not records: raise ValueError('No allocations')
-    df=pd.DataFrame(records,columns=['Lender','Bucket','POD','Base','Rate','Target','Forecast','Allocated FTE','Cost','Commitment','Linear'])
-    for col in df.columns[3:-1]:
-        df[col]=pd.to_numeric(df[col],errors='coerce')
-    if any(df[k].isna().all() for k in ['Target','Forecast']): raise ValueError('Revenue unavailable')
+        r,t,x=at(0,i,fcols),at(1,i,fcols),at(2,i,fcols)
+        p,l,e,d=[f'{c}{n}' for c in (cols['POD Min. Committment %'],cols['Commercial Base'],'E','D')]
+        rr=f"{cols['POD Target']}{n}";tt=f"{cols['Min Target Commercials']}{n}"
+        return norm(r) in {f'={p}*{l}',f'={l}*{p}',f'={p}*{l}*90%',f'={e}*{p}',f'={d}*{p}'} and norm(x) in {f'=IFERROR({tt}*{rr},0)',f'=IFERROR({tt}*{rr},0)*90%'} and isinstance(t,(int,float)) and not isinstance(t,bool) and 0<t<=1
+    rows=[]
+    for i in range(len(data[0])):
+        if not str(at(0,i) or '').strip():continue
+        row={k:at(j,i) for j,k in enumerate(FIELDS)}
+        for k in TEXT_COLS:row[k]=str(row[k] or 'Unassigned').strip()
+        row['Linear']=linear(i);rows.append(row)
+    if not rows:raise ValueError('No allocation rows')
+    df=pd.DataFrame(rows)
+    for c in FIELDS:
+        if c not in TEXT_COLS:df[c]=pd.to_numeric(df[c],errors='coerce')
+    df.loc[df['Finance Cost']<0,'Finance Cost']=float('nan')
+    if any(df[c].isna().all() for c in ('Target','Current','Forecast','Finance Cost')):raise ValueError('Required metrics unavailable')
     df['At risk']=(df.Target-df.Forecast).clip(lower=0)
-    eligible=df.Linear & (df.Commitment>0) & (df.Commitment<=1) & (df.Target>0) & df.Cost.notna() & (df.Cost>=0)
-    df['Break-even slope']=(df.Target/df.Commitment).where(eligible)
-    df['Break-even cost']=df.Cost.where(eligible)
+    elig=df.Linear&(df.Commitment>0)&(df.Commitment<=1)&(df.Target>0)&df['Finance Cost'].notna()
+    df['Break-even slope']=(df.Target/df.Commitment).where(elig)
+    df['Break-even cost']=df['Finance Cost'].where(elig)
     return df
-
-def div(x,y):
-    return x/y if pd.notna(y) and y>0 and pd.notna(x) else float('nan')
-
+def div(x,y):return x/y if pd.notna(y) and y>0 and pd.notna(x) else float('nan')
 def stats(d):
-    s=d.sum(numeric_only=True,min_count=1).to_dict()
-    a=s['Allocated FTE']; f=s['Forecast']
-    fm=d[(d['Allocated FTE']>0)&d.Forecast.notna()]
-    fp=div(fm.Forecast.sum(min_count=1),fm['Allocated FTE'].sum(min_count=1))
-    need=div(s['Target'],fp)
-    return {'Target':s['Target'],'Forecast':f,'Forecast %':100*div(f,s['Target']),
-            'At risk':s['At risk'],'Net gap':s['Target']-f,'Forecast / FTE':fp,
-            'Break-even %':100*div(s['Break-even cost'],s['Break-even slope']),
-            'Allocated FTE':a,'Required FTE':need,'FTE gap':need-a,'Cost':s['Cost'],'Forecast profit':f-s['Cost']}
+    def su(k):return d[k].sum(min_count=1)
+    def matched(revenue,cost):
+        x=d[d[revenue].notna()&d[cost].notna()]
+        return x[revenue].sum(min_count=1),x[cost].sum(min_count=1),len(x)
+    target,cur,forecast,finance,fte=map(su,['Target','Current','Forecast','Finance Cost','Allocated FTE'])
+    cm,cc,cn=matched('Current','Finance Cost');fm,fc,fn=matched('Forecast','Finance Cost')
+    m=d[d['Finance Cost'].notna()&d['Advisor Cost'].notna()]
+    ap=m['Advisor Cost'].sum(min_count=1);fp=m['Finance Cost'].sum(min_count=1)
+    def prod(k):
+        x=d[(d['Allocated FTE']>0)&d[k].notna()]
+        return div(x[k].sum(min_count=1),x['Allocated FTE'].sum(min_count=1))
+    need=div(target,prod('Forecast'))
+    return {'Target':target,'Forecast':forecast,'Current':cur,'Gap':target-forecast,
+        'Current gap':target-cur,'Forecast %':100*div(forecast,target),'Current %':100*div(cur,target),
+        'Gross risk':su('At risk'),'Finance cost':finance,'Advisor cost':su('Advisor Cost'),
+        'Current contribution':cm-cc,'Forecast contribution':fm-fc,
+        'Current CM %':100*div(cm-cc,cm),'Forecast CM %':100*div(fm-fc,fm),
+        'Current covered revenue':cm,'Current covered cost':cc,'Forecast covered revenue':fm,'Forecast covered cost':fc,
+        'Current matched rows':cn,'Forecast matched rows':fn,'Cost rows':int(d['Finance Cost'].notna().sum()),
+        'Allocations':len(d),'Cost comparison delta':fp-ap,'Cost comparison rows':len(m),
+        'Allocated FTE':fte,'Required FTE':need,'FTE gap':need-fte,'Current / FTE':prod('Current'),
+        'Forecast / FTE':prod('Forecast'),'Break-even %':100*div(su('Break-even cost'),su('Break-even slope')),
+        'Break-even rows':int(d['Break-even slope'].notna().sum())}
 
 st.set_page_config(page_title='Revenue Dashboard',layout='wide')
 st.markdown("""<style>.block-container{padding-top:3rem;max-width:1550px}
@@ -119,80 +135,83 @@ def update():
         state.updated=datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%d %b %Y · %H:%M:%S IST')
         state.problem=''
     except Exception as exc:
-        logging.exception('Dashboard refresh failed')
         status=getattr(getattr(exc,'response',None),'status_code',None)
         known={403:'Check Google Sheets API access and viewer permission.',
                404:'Check access to the source spreadsheet.',
                429:'Google quota reached. The next cycle will retry.'}
-        state.problem=f'{known.get(status,str(exc))} ({type(exc).__name__})'
+        state.problem=known.get(status,'Check private source authorization or required Target headers.')+' ('+type(exc).__name__+')'
 
 @st.fragment(run_every=300)
 def dashboard():
     title,btn=st.columns([5,1])
-    title.caption('REVENUE PLANNING    /    COLLECTIONS')
+    title.caption('COMMERCIAL PERFORMANCE  /  REVENUE & COST')
     title.title('Revenue dashboard')
     manual=btn.button('Refresh now',type='primary',use_container_width=True)
     if manual or 'attempt' not in state or time.monotonic()-state.attempt>=295:
-        state.attempt=time.monotonic()
-        update()
+        state.attempt=time.monotonic();update()
     if state.get('problem'):
-        st.warning(('Showing last successful data. ' if 'data' in state else 'No live data. ')+state.problem)
-    if 'data' not in state: return
+        st.warning(('Showing last successful snapshot. ' if 'data' in state else 'No live data. ')+state.problem)
+    if 'data' not in state:return
     src=state.data
-    st.caption(f"Last successful read · {state.updated}   |   Every 5 minutes while open")
-    left,right=st.columns(2)
-    pod=left.selectbox('POD leader',['All PODs']+sorted(src.POD.unique()))
+    st.caption(f"Last successful read: {state.updated} | Auto-refresh every 5 minutes while open")
+    a,b,c=st.columns(3)
+    pod=a.selectbox('POD leader',['All PODs']+sorted(src.POD.unique()))
     d=src if pod=='All PODs' else src[src.POD==pod]
-    lender=right.selectbox('Lender',['All lenders']+sorted(d.Lender.unique()))
-    if lender!='All lenders': d=d[d.Lender==lender]
+    lender=b.selectbox('Lender',['All lenders']+sorted(d.Lender.unique()))
+    if lender!='All lenders':d=d[d.Lender==lender]
+    bucket=c.selectbox('Bucket',['All buckets']+sorted(d.Bucket.unique()))
+    if bucket!='All buckets':d=d[d.Bucket==bucket]
+    if d.empty:st.info('No matching allocations.');return
     s=stats(d)
     def cards(items):
-        for c,(label,val) in zip(st.columns(len(items)),items): c.metric(label,val)
-    cards([('Minimum target',money(s['Target'])),('Month-end forecast',money(s['Forecast'])),('Forecast achievement',num(s['Forecast %'],'%'))])
-    cards([('Gross revenue at risk',money(s['At risk'])),('Net gap after offsets',money(s['Net gap'])),('Allocated cost',money(s['Cost'])),('Forecast profit',money(s['Forecast profit']))])
-    def grouped(k):
-        return pd.DataFrame([{k:name,**stats(v)} for name,v in d.groupby(k)])
+        for col,(label,value) in zip(st.columns(len(items)),items):col.metric(label,value)
+    st.subheader('01  Revenue overview')
+    cards([('Target revenue',money(s['Target'])),('Forecast revenue',money(s['Forecast'])),('Current revenue',money(s['Current'])),('Gap revenue (target − forecast)',money(s['Gap']))])
+    cards([('Forecast achievement',num(s['Forecast %'],'%')),('Current achievement',num(s['Current %'],'%')),('Current gap (target − current)',money(s['Current gap'])),('Gross bucket shortfall',money(s['Gross risk']))])
+    st.caption('Forecast is the source’s minimum DRR estimate, not an AI prediction. Positive gaps indicate shortfall; negative gaps indicate overachievement.')
+    def grouped(k):return pd.DataFrame([{k:name,**stats(v)} for name,v in d.groupby(k)])
     l,r=st.columns(2)
     with l.container(border=True):
-        st.subheader('Target vs forecast')
+        st.subheader('Target vs current vs forecast')
         group=st.radio('Compare by',['POD','Lender'],horizontal=True)
-        g=grouped(group).nlargest(10,'Target').set_index(group)
-        st.bar_chart(g[['Target','Forecast']]/1e5,stack=False,color=['#203c58','#13988c'],y_label='₹ lakh',height=270)
-        st.caption('Up to 10 largest targets in this selection.')
+        chart=grouped(group).nlargest(12,'Target').set_index(group)
+        st.bar_chart(chart[['Target','Current','Forecast']]/1e5,stack=False,color=['#253d5a','#5c9cb5','#169c8b'],y_label='₹ lakh',height=300)
     with r.container(border=True):
-        st.subheader('Largest bucket shortfalls')
-        st.caption('Gross revenue at risk before other buckets offset losses')
-        top=d[d['At risk']>0].nlargest(5,'At risk')
-        if top.empty: st.info('No positive gaps in the available figures.')
+        st.subheader('Largest revenue gaps')
+        top=d[d['At risk']>0].nlargest(7,'At risk')
+        if top.empty:st.info('No positive bucket shortfalls.')
         for _,row in top.iterrows():
-            label,amount=st.columns([3,1])
-            label.write(f"{row.Lender} · {row.Bucket}")
-            amount.write(money(row['At risk']))
+            x,y=st.columns([4,1]);x.write(f"{row.Lender} · {row.Bucket}");y.write(money(row['At risk']))
             st.progress(float(row['At risk']/top['At risk'].max()))
-    st.subheader('Advisor productivity and staffing')
-    cards([('Forecast / advisor',money(s['Forecast / FTE'])),('Est. break-even (eligible rows)',num(s['Break-even %'],'%')),('Estimated FTE gap',num(s['FTE gap'],'',1))])
-    valid=d['Break-even slope'].notna().sum()
-    st.info(f"Allocated capacity  ·  {num(s['Allocated FTE'],'',1)} FTE     |     Estimated requirement  ·  {num(s['Required FTE'],'',1)} FTE at forecast productivity     |     Break-even coverage  ·  {valid} of {len(d)} rows; excludes non-linear payout structures")
-    st.caption(f"{len(d)} allocations · {d.Target.isna().sum()} missing targets · {d['Allocated FTE'].isna().sum()} missing FTE · {d.Forecast.isna().sum()} missing forecasts. Source forecasts are preserved.")
-    st.subheader('Portfolio breakdown')
-    a,b=st.columns(2)
-    k=a.selectbox('Detail level',TEXT_COLS)
-    q=b.text_input('Search results')
+    st.subheader('02  Finance cost and contribution')
+    cards([('Finance allocated cost',money(s['Finance cost'])),('Internal advisor cost',money(s['Advisor cost'])),('Current contribution (matched)',money(s['Current contribution'])),('Forecast contribution (matched)',money(s['Forecast contribution']))])
+    cards([('Current CM %',num(s['Current CM %'],'%')),('Forecast CM %',num(s['Forecast CM %'],'%')),('Finance cost coverage',f"{s['Cost rows']}/{s['Allocations']}"),('Common-row cost difference',money(s['Cost comparison delta']))])
+    st.info(f"Current contribution uses {s['Current matched rows']} rows: {money(s['Current covered revenue'])} revenue − {money(s['Current covered cost'])} cost. Forecast contribution uses {s['Forecast matched rows']} rows: {money(s['Forecast covered revenue'])} forecast − {money(s['Forecast covered cost'])} cost. Missing costs/revenue are excluded, not treated as zero.")
+    st.caption('Finance cost is imported from Finance and allocated by case count on combined buckets. Contribution is revenue less mapped Finance cost, not fully loaded net profit. Common-row comparison is Finance cost minus advisor-based internal cost.')
+    missing=d[d['Finance Cost'].isna()]
+    if not missing.empty:
+        with st.expander(f'{len(missing)} allocations without verified finance cost'):
+            st.dataframe(missing[['Lender','Bucket','POD','Current','Forecast','Advisor Cost']],hide_index=True,use_container_width=True)
+    st.subheader('03  Manpower and productivity')
+    cards([('Allocated FTE',num(s['Allocated FTE'],'',1)),('Estimated required FTE',num(s['Required FTE'],'',1)),('FTE gap',num(s['FTE gap'],'',1)),('Break-even % (eligible)',num(s['Break-even %'],'%'))])
+    cards([('Current revenue / FTE',money(s['Current / FTE'])),('Forecast / FTE',money(s['Forecast / FTE'])),('Break-even eligible rows',f"{s['Break-even rows']}/{s['Allocations']}")])
+    st.caption('FTE is allocated capacity, not actual attendance. Required FTE assumes forecast productivity; break-even uses recognized fixed-rate rows only.')
+    st.subheader('04  Detailed allocation performance')
+    a,b=st.columns(2);k=a.selectbox('Detail level',['Bucket','Lender','POD']);q=b.text_input('Search')
     if k=='Bucket':
-        out=pd.DataFrame([{'Bucket':v.Bucket.iloc[0],'Lender':v.Lender.iloc[0],'POD':v.POD.iloc[0],**stats(v)} for _,v in d.groupby(level=0)])
-    else: out=grouped(k)
-    text=[c for c in TEXT_COLS if c in out.columns]
-    if q: out=out[out[text].apply(lambda x:x.str.contains(q,case=False,regex=False)).any(axis=1)]
-    out=out.sort_values('At risk',ascending=False).round(2)
-    st.caption('Amounts in rupees. Positive gaps indicate shortfalls. Search applies to this table and its export.')
-    st.dataframe(out,hide_index=True,use_container_width=True,height=420)
+        out=pd.DataFrame([{'Lender':v.Lender.iloc[0],'Bucket':v.Bucket.iloc[0],'POD':v.POD.iloc[0],'Current commercial':v.Commercial.iloc[0],**stats(v)} for _,v in d.groupby(level=0)])
+    else:out=grouped(k)
+    textcols=[c for c in TEXT_COLS if c in out.columns]
+    if q:out=out[out[textcols].apply(lambda x:x.str.contains(q,case=False,regex=False)).any(axis=1)]
+    keys=textcols+['Target','Forecast','Current','Gap','Current gap','Forecast %','Current %','Finance cost','Advisor cost','Current contribution','Forecast contribution','Forecast CM %','Cost rows','Allocations','Allocated FTE','Current / FTE','Forecast / FTE','FTE gap','Break-even %','Gross risk']
+    if 'Current commercial' in out:keys.insert(len(textcols),'Current commercial')
+    out=out[keys].sort_values('Gap',ascending=False).round(2)
+    st.caption('All monetary values in rupees. Commercial values are raw rates (0.19 = 19%) or fixed payouts, as defined by the source.')
+    st.dataframe(out,hide_index=True,use_container_width=True,height=500)
     csv=out.copy()
-    for col in text:
-        csv[col]=csv[col].map(lambda v:"'"+v if str(v).lstrip().startswith(('=','+','-','@')) else v)
+    for col in textcols:csv[col]=csv[col].map(lambda v:"'"+v if str(v).lstrip().startswith(('=','+','-','@')) else v)
     st.download_button('Export filtered CSV',csv.to_csv(index=False).encode('utf-8-sig'),'Revenue_'+k+'.csv','text/csv',on_click='ignore')
-    with st.expander('Calculations and limitations'):
-        st.write('Target X, forecast Y, allocated cost AC and advisor equivalents AA come from Target. Totals exclude missing values. Net gap equals target less forecast. Gross risk sums positive gaps by row. Forecast profit subtracts allocated cost only.')
-        st.write('Revenue per advisor uses matched records with positive allocated FTE and known revenue. Required FTE divides the target by forecast revenue per FTE for the selection. This assumes productivity stays constant. Allocated capacity can differ from attendance. Staffing estimates are planning scenarios.')
-        st.write('Break-even is an estimated common commitment percentage for rows with recognized linear fixed-rate target formulas: sum eligible cost divided by sum minimum target revenue / commitment. It excludes variable slab rates, fixed payments, unknown formulas and missing values. This is not an exact portfolio-wide efficiency; per-bucket units may differ.')
-
+    with st.expander('Metric definitions'):
+        st.write('The Target tab is the only source. Revenue and costs use named headers, not brittle fixed column positions. Target = Min Expected Revenue; Forecast = Min DRR Based Revenue; Current = corrected Current Revenue; Finance cost = Finance Total Cost (Allocated). Gap = Target − Forecast. Gross risk sums only positive allocation-level gaps.')
+        st.write('Contribution subtracts mapped Finance cost only on rows with corresponding revenue. Finance cost and advisor cost are compared on the same covered rows. Required FTE = target / forecast revenue per allocated FTE. Break-even = eligible finance cost / sum(target revenue / commitment); not a portfolio-wide break-even rate.')
 dashboard()
