@@ -113,10 +113,10 @@ if missing:
 
 state=st.session_state
 # New deployment must not reuse an older session's data schema.
-if state.get('dashboard_schema_version')!='v4.0':
+if state.get('dashboard_schema_version')!='v4.1':
     for key in ('data','attempt','updated','problem'):
         state.pop(key,None)
-    state.dashboard_schema_version='v4.0'
+    state.dashboard_schema_version='v4.1'
 def money(x):
     if pd.isna(x): return '—'
     v=abs(x)
@@ -149,7 +149,7 @@ def donut(value,label):
     pct=max(0,min(100,float(value))) if known else 0
     color='#159a88' if known and value>=100 else '#427db1'
     shown=f'{value:.1f}%' if known else '—'
-    return f"""<div style="text-align:center;flex:1;min-width:100px"><div style="width:106px;height:106px;margin:8px auto;background:conic-gradient({color} 0% {pct}%,#e6ecf1 {pct}% 100%);border-radius:50%;display:grid;place-items:center"><div style="width:78px;height:78px;background:var(--background-color,#fff);border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:18px">{html.escape(shown)}</div></div><small>{html.escape(label)} achievement</small></div>"""
+    return f"""<div style="text-align:center;flex:1;min-width:100px"><div style="width:106px;height:106px;margin:8px auto;background:conic-gradient({color} 0% {pct}%,#e6ecf1 {pct}% 100%);border-radius:50%;display:grid;place-items:center"><div style="width:78px;height:78px;background:#ffffff;color:#172b44;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:18px">{html.escape(shown)}</div></div><small>{html.escape(label)} achievement</small></div>"""
 def lender_cards(frame,level,modes,sort_mode,ascending,clickable=True):
     summaries=[(str(name),stats(v)) for name,v in frame.groupby(level,sort=True)]
     def key(pair):
