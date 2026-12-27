@@ -86,7 +86,7 @@ def stats(d):
         matched=d[(d['Allocated FTE']>0)&d[k].notna()]
         productivity=div(matched[k].sum(min_count=1),matched['Allocated FTE'].sum(min_count=1))
         need=div(target,productivity)
-        result.update({mode+' P&L':rev-c,mode+' CM %':100*div(rev-c,rev),
+        result.update({mode+' P&L':su(k)-cost,mode+' CM %':100*div(su(k)-cost,su(k)),
                        mode+' covered revenue':rev,mode+' covered cost':c,mode+' P&L rows':len(m),
                        mode+' revenue / FTE':productivity,mode+' required FTE':need,mode+' FTE gap':need-fte})
     return result
@@ -125,10 +125,10 @@ if missing:
 
 state=st.session_state
 # New deployment must not reuse an older session's data schema.
-if state.get('dashboard_schema_version')!='v4.2':
+if state.get('dashboard_schema_version')!='v4.3':
     for key in ('data','attempt','updated','problem'):
         state.pop(key,None)
-    state.dashboard_schema_version='v4.2'
+    state.dashboard_schema_version='v4.3'
 def money(x):
     if pd.isna(x): return '—'
     v=abs(x)
@@ -187,7 +187,7 @@ def lender_cards(frame,level,modes,sort_mode,ascending,clickable=True):
                     p=s[m+' P&L']; icon='🔴' if pd.notna(p) and p<0 else '🟢' if pd.notna(p) else '⚪'
                     st.markdown(f"**{m} revenue:** {money(s[m+' revenue'])}  \n**{m} gap:** {money(s[gap])}")
                     st.markdown(f"<div style=\"font-weight:700;color:{pnl_color(p)}\">{html.escape(m)} P&amp;L: {html.escape(money(p))} · CM {html.escape(num(s[m+' CM %'],'%'))}</div>",unsafe_allow_html=True)
-                if s['Cost reconciled rows']<s['Allocations']:st.caption('Some finance costs are missing; P&L uses reconciled rows only.')
+                if s['Cost reconciled rows']<s['Allocations']:st.caption('Some finance costs are missing or unreconciled; P&L is provisional.')
 def open_lender(name):
     state.drill_lender=name
 def close_lender():
@@ -272,7 +272,7 @@ def dashboard():
     for col,(m,k) in zip(st.columns(2*len(modes)),[(m,k) for m in modes for k in (' P&L',' CM %')]):
         value=s[m+k];shown=money(value) if k==' P&L' else num(value,'%')
         col.markdown(f'<div style="padding:14px;background:#17194c;border:1px solid #545eff;border-radius:18px"><small>{html.escape(m+k)}</small><br><span style="font-size:28px;font-weight:700;color:{pnl_color(value)}">{html.escape(shown)}</span></div>',unsafe_allow_html=True)
-    st.caption('P&L = selected revenue − Finance cost. CM % = P&L ÷ selected revenue × 100. P&L and CM use only allocations with corresponding revenue and reconciled cost; no missing cost treated as zero.')
+    st.caption('P&L = total selected revenue − total finance cost. CM % = P&L ÷ total selected revenue × 100. Missing or unreconciled costs make these totals provisional; no missing cost is imputed.')
     sort_mode,ascending=sort_controls('Lender performance')
     st.caption('Select a lender by name to open its full-screen-style bucket detail. Sort by P&L to prioritize losses.')
     lender_cards(d,'Lender',modes,sort_mode,ascending)
@@ -282,7 +282,7 @@ def dashboard():
         pkeys=[pgroup,'Total finance cost']+[k for m in modes for k in (m+' revenue',m+' P&L',m+' CM %')]
         st.dataframe(pnl_table(p[pkeys].sort_values(sort_mode+' P&L',ascending=ascending).round(2)),hide_index=True,use_container_width=True,height=320)
     if s['Cost reconciled rows']<s['Allocations']:
-        st.warning('Some allocations have missing or unreconciled finance costs; their P&L is not counted.')
+        st.warning('Some allocations have missing or unreconciled finance costs. Total P&L uses the available finance cost sum and is provisional.')
         with st.expander('Allocations without reconciled finance cost'):
             st.dataframe(d.loc[~d['Cost reconciled'],TEXT_COLS+[m+' revenue' for m in modes]+['Total finance cost']],hide_index=True,use_container_width=True)
     st.subheader('03  Manpower & productivity')
