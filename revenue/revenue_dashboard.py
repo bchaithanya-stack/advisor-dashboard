@@ -125,10 +125,10 @@ if missing:
 
 state=st.session_state
 # New deployment must not reuse an older session's data schema.
-if state.get('dashboard_schema_version')!='v4.3':
+if state.get('dashboard_schema_version')!='v4.4':
     for key in ('data','attempt','updated','problem'):
         state.pop(key,None)
-    state.dashboard_schema_version='v4.3'
+    state.dashboard_schema_version='v4.4'
 def money(x):
     if pd.isna(x): return '—'
     v=abs(x)
@@ -152,11 +152,13 @@ def pnl_color(x):
     return '#ff8383' if pd.notna(x) and x<0 else '#86efac' if pd.notna(x) and x>0 else '#b8bcff'
 def pnl_style(x):
     return f'color: {pnl_color(x)}; font-weight: 650'
-def pnl_table(df,digits=2):
+def pnl_table(df,digits=2,total_index=None):
     cols=[c for c in df.columns if c.endswith(' P&L') or c.endswith(' CM %')]
     numeric=list(df.select_dtypes(include='number').columns)
     sty=df.style.set_properties(**{'background-color':'#151846','color':'#e6e8ff'})
     if numeric:sty=sty.format({c:'{:,.%df}' % digits for c in numeric},na_rep='—')
+    if total_index is not None:
+        sty=sty.apply(lambda row:['background-color:#303477; font-weight:800; border-top:2px solid #777dff' if row.name==total_index else '' for _ in row],axis=1)
     return sty.map(pnl_style,subset=cols) if cols else sty
 def donut(value,label):
     # A revenue-achievement ring is capped visually at 100%; printed value remains exact.
@@ -297,7 +299,10 @@ def dashboard():
     if level=='Bucket':out=pd.DataFrame([{**{k:row[k] for k in TEXT_COLS},**stats(d.loc[[i]])} for i,row in d.iterrows()])
     else:out=grouped(level)
     textcols=[c for c in TEXT_COLS if c in out.columns]
-    if q:out=out[out[textcols].apply(lambda x:x.str.contains(q,case=False,regex=False)).any(axis=1)]
+    detail_rows=d
+    if q:
+        out=out[out[textcols].apply(lambda x:x.str.contains(q,case=False,regex=False)).any(axis=1)]
+        detail_rows=d[d[textcols].apply(lambda x:x.str.contains(q,case=False,regex=False)).any(axis=1)]
     if view=='Both':
         rkeys=['Target revenue','Forecast revenue','Current revenue','Gap revenue','Current gap revenue','Forecast achievement %','Current achievement %']
         sortkey='Gap revenue'
@@ -307,10 +312,15 @@ def dashboard():
         rkeys=['Target revenue',view+' revenue',sortkey,view+' achievement %']
         fkeys=['Allocated FTE',view+' required FTE',view+' FTE gap',view+' revenue / FTE']
     keys=textcols+rkeys+list(COST_FIELDS)+['Total finance cost']+[k for m in modes for k in (m+' P&L',m+' CM %')]+fkeys
-    out=out[keys].sort_values(sortkey,ascending=False)
-    st.caption('All money values in rupees. Missing values are blank, not zero.')
+    out=out[keys].sort_values(sortkey,ascending=False).reset_index(drop=True)
+    total_index=None
+    if not detail_rows.empty:
+        total_index=len(out)
+        total={**stats(detail_rows),**{k:('TOTAL' if k==textcols[0] else '') for k in textcols}}
+        out=pd.concat([out,pd.DataFrame([total])[keys]],ignore_index=True)
+    st.caption('All money values in rupees. Missing values are blank, not zero. TOTAL reflects the displayed selection; percentages and FTE estimates are recalculated from the filtered totals.')
     number_cols={c:st.column_config.NumberColumn(format='%.1f') for c in out.select_dtypes(include='number').columns}
-    st.dataframe(pnl_table(out,digits=1),column_config=number_cols,hide_index=True,use_container_width=True,height=500)
+    st.dataframe(pnl_table(out,digits=1,total_index=total_index),column_config=number_cols,hide_index=True,use_container_width=True,height=500)
     csv=out.copy()
     csv[csv.select_dtypes(include='number').columns]=csv.select_dtypes(include='number').round(1)
     for col in textcols:csv[col]=csv[col].map(lambda v:"'"+v if str(v).lstrip().startswith(('=','+','-','@')) else v)
