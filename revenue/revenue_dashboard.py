@@ -92,10 +92,22 @@ def stats(d):
     return result
 
 st.set_page_config(page_title='Revenue Dashboard',layout='wide')
-st.markdown("""<style>.block-container{padding-top:3rem;max-width:1550px}
-[data-testid=stMetric]{background:white;border:1px solid #dce5ec;padding:15px;border-radius:14px}
-[data-testid=stMetricValue]{font-size:clamp(20px,2vw,30px);font-weight:650;color:#14263a}
-[data-testid=stMetricLabel]{color:#46627b}
+st.markdown("""<style>
+.block-container{padding-top:3rem;max-width:1550px}
+[data-testid=stAppViewContainer], [data-testid=stHeader]{background:#090a2f;color:#ffffff}
+[data-testid=stAppViewContainer] h1{color:white}
+[data-testid=stAppViewContainer] h2,[data-testid=stAppViewContainer] h3{color:#cfd2ff}
+[data-testid=stAppViewContainer] p,[data-testid=stWidgetLabel] label,[data-testid=stWidgetLabel] p{color:#ffffff}
+[data-testid=stCaptionContainer] p{color:#b8bcff}
+[data-testid=stMetric]{background:#17194c;border:1px solid #545eff;padding:15px;border-radius:18px;box-shadow:0 0 15px rgba(120,120,255,.16)}
+[data-testid=stMetricValue]{font-size:clamp(20px,2vw,30px);font-weight:650;color:white}
+[data-testid=stMetricLabel] p{color:#cfd2ff}
+[data-testid=stVerticalBlockBorderWrapper]{border-color:#5058d4}
+[data-testid=stContainer] {border-color:#5058d4}
+.stSelectbox div[data-baseweb=select],.stTextInput div[data-baseweb=input]{background:#17194c;color:white}
+.stButton button,.stDownloadButton button{background:#17194c;color:white;border-color:#545eff}
+[data-testid=stExpander] summary{background:#17194c;color:#cfd2ff}
+[data-testid=stDataFrame]{border:1px solid #5058d4;border-radius:12px}
 </style>""",unsafe_allow_html=True)
 
 # Configure private hosting. If unavailable, do not deploy this dashboard publicly.
@@ -113,10 +125,10 @@ if missing:
 
 state=st.session_state
 # New deployment must not reuse an older session's data schema.
-if state.get('dashboard_schema_version')!='v4.1':
+if state.get('dashboard_schema_version')!='v4.2':
     for key in ('data','attempt','updated','problem'):
         state.pop(key,None)
-    state.dashboard_schema_version='v4.1'
+    state.dashboard_schema_version='v4.2'
 def money(x):
     if pd.isna(x): return '—'
     v=abs(x)
@@ -137,19 +149,22 @@ def update():
         state.problem=known.get(status,'Check private source authorization or required Target headers.')+' ('+type(exc).__name__+')'
 
 def pnl_color(x):
-    return '#c63434' if pd.notna(x) and x<0 else '#16845a' if pd.notna(x) and x>0 else '#62748a'
+    return '#ff8383' if pd.notna(x) and x<0 else '#86efac' if pd.notna(x) and x>0 else '#b8bcff'
 def pnl_style(x):
     return f'color: {pnl_color(x)}; font-weight: 650'
-def pnl_table(df):
+def pnl_table(df,digits=2):
     cols=[c for c in df.columns if c.endswith(' P&L') or c.endswith(' CM %')]
-    return df.style.map(pnl_style,subset=cols) if cols else df
+    numeric=list(df.select_dtypes(include='number').columns)
+    sty=df.style.set_properties(**{'background-color':'#151846','color':'#e6e8ff'})
+    if numeric:sty=sty.format({c:'{:,.%df}' % digits for c in numeric},na_rep='—')
+    return sty.map(pnl_style,subset=cols) if cols else sty
 def donut(value,label):
     # A revenue-achievement ring is capped visually at 100%; printed value remains exact.
     known=pd.notna(value) and math.isfinite(float(value))
     pct=max(0,min(100,float(value))) if known else 0
-    color='#159a88' if known and value>=100 else '#427db1'
+    color='#22c55e' if known and value>=100 else '#777dff'
     shown=f'{value:.1f}%' if known else '—'
-    return f"""<div style="text-align:center;flex:1;min-width:100px"><div style="width:106px;height:106px;margin:8px auto;background:conic-gradient({color} 0% {pct}%,#e6ecf1 {pct}% 100%);border-radius:50%;display:grid;place-items:center"><div style="width:78px;height:78px;background:#ffffff;color:#172b44;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:18px">{html.escape(shown)}</div></div><small>{html.escape(label)} achievement</small></div>"""
+    return f"""<div style="text-align:center;flex:1;min-width:100px"><div style="width:106px;height:106px;margin:8px auto;background:conic-gradient({color} 0% {pct}%,#35376d {pct}% 100%);border-radius:50%;display:grid;place-items:center"><div style="width:78px;height:78px;background:#17194c;color:#ffffff;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:18px">{html.escape(shown)}</div></div><small style="color:#cfd2ff">{html.escape(label)} achievement</small></div>"""
 def lender_cards(frame,level,modes,sort_mode,ascending,clickable=True):
     summaries=[(str(name),stats(v)) for name,v in frame.groupby(level,sort=True)]
     def key(pair):
@@ -202,10 +217,13 @@ def dashboard():
     if bucket!='All buckets':d=d[d.Bucket==bucket]
     if d.empty:st.info('No matching allocations.');return
     s=stats(d)
-    sort_l,sort_r=st.columns(2)
-    sort_mode=sort_l.selectbox('Sort P&L by',modes,index=0,key='sort_basis') if view=='Both' else view
-    order=sort_r.selectbox('Lender / bucket order',['Loss accounts first','Profit accounts first'],key='sort_order')
-    ascending=order=='Loss accounts first'
+    # Keep sort controls beside the relevant chart collection.
+    def sort_controls(heading):
+        h,sort_l,sort_r=st.columns([2,1,1])
+        h.subheader(heading)
+        sort_mode=sort_l.selectbox('Sort P&L by',modes,index=0,key='sort_basis') if view=='Both' else view
+        order=sort_r.selectbox('Lender / bucket order',['Loss accounts first','Profit accounts first'],key='sort_order')
+        return sort_mode,order=='Loss accounts first'
     if state.get('drill_lender'):
         selected=state.drill_lender
         detail=d[d.Lender==selected]
@@ -216,6 +234,7 @@ def dashboard():
         sm=stats(detail)
         for col,(label,val) in zip(st.columns(2+2*len(modes)),[('Target',money(sm['Target revenue'])),('Finance cost',money(sm['Total finance cost']))]+[(m+' revenue',money(sm[m+' revenue'])) for m in modes]+[(m+' P&L',money(sm[m+' P&L'])) for m in modes]):
             col.metric(label,val)
+        sort_mode,ascending=sort_controls('Bucket performance')
         lender_cards(detail,'Bucket',modes,sort_mode,ascending,clickable=False)
         with st.expander('Finance cost components for this lender'):
             cost_table=pd.DataFrame({'Cost component':list(COST_FIELDS),'Amount (₹)':[sm[k] for k in COST_FIELDS]})
@@ -252,9 +271,9 @@ def dashboard():
     cards([('Total finance cost',money(s['Total finance cost']))])
     for col,(m,k) in zip(st.columns(2*len(modes)),[(m,k) for m in modes for k in (' P&L',' CM %')]):
         value=s[m+k];shown=money(value) if k==' P&L' else num(value,'%')
-        col.markdown(f'<div style="padding:14px;border:1px solid #dce5ec;border-radius:14px"><small>{html.escape(m+k)}</small><br><span style="font-size:28px;font-weight:700;color:{pnl_color(value)}">{html.escape(shown)}</span></div>',unsafe_allow_html=True)
+        col.markdown(f'<div style="padding:14px;background:#17194c;border:1px solid #545eff;border-radius:18px"><small>{html.escape(m+k)}</small><br><span style="font-size:28px;font-weight:700;color:{pnl_color(value)}">{html.escape(shown)}</span></div>',unsafe_allow_html=True)
     st.caption('P&L = selected revenue − Finance cost. CM % = P&L ÷ selected revenue × 100. P&L and CM use only allocations with corresponding revenue and reconciled cost; no missing cost treated as zero.')
-    st.subheader('Lender performance')
+    sort_mode,ascending=sort_controls('Lender performance')
     st.caption('Select a lender by name to open its full-screen-style bucket detail. Sort by P&L to prioritize losses.')
     lender_cards(d,'Lender',modes,sort_mode,ascending)
     with st.expander('P&L by POD or lender'):
@@ -288,10 +307,12 @@ def dashboard():
         rkeys=['Target revenue',view+' revenue',sortkey,view+' achievement %']
         fkeys=['Allocated FTE',view+' required FTE',view+' FTE gap',view+' revenue / FTE']
     keys=textcols+rkeys+list(COST_FIELDS)+['Total finance cost']+[k for m in modes for k in (m+' P&L',m+' CM %')]+fkeys
-    out=out[keys].sort_values(sortkey,ascending=False).round(2)
+    out=out[keys].sort_values(sortkey,ascending=False)
     st.caption('All money values in rupees. Missing values are blank, not zero.')
-    st.dataframe(pnl_table(out),hide_index=True,use_container_width=True,height=500)
+    number_cols={c:st.column_config.NumberColumn(format='%.1f') for c in out.select_dtypes(include='number').columns}
+    st.dataframe(pnl_table(out,digits=1),column_config=number_cols,hide_index=True,use_container_width=True,height=500)
     csv=out.copy()
+    csv[csv.select_dtypes(include='number').columns]=csv.select_dtypes(include='number').round(1)
     for col in textcols:csv[col]=csv[col].map(lambda v:"'"+v if str(v).lstrip().startswith(('=','+','-','@')) else v)
     st.download_button('Export filtered CSV',csv.to_csv(index=False).encode('utf-8-sig'),'Revenue_PnL_'+view+'_'+level+'.csv','text/csv',on_click='ignore')
 dashboard()
