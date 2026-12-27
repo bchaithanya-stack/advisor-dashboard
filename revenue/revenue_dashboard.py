@@ -2,6 +2,8 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import hashlib
+import html
+import math
 import re
 import time
 import pandas as pd
@@ -111,10 +113,10 @@ if missing:
 
 state=st.session_state
 # New deployment must not reuse an older session's data schema.
-if state.get('dashboard_schema_version')!='v3.0':
+if state.get('dashboard_schema_version')!='v4.0':
     for key in ('data','attempt','updated','problem'):
         state.pop(key,None)
-    state.dashboard_schema_version='v3.0'
+    state.dashboard_schema_version='v4.0'
 def money(x):
     if pd.isna(x): return '—'
     v=abs(x)
@@ -133,6 +135,48 @@ def update():
                404:'Check access to the source spreadsheet.',
                429:'Google quota reached. The next cycle will retry.'}
         state.problem=known.get(status,'Check private source authorization or required Target headers.')+' ('+type(exc).__name__+')'
+
+def pnl_color(x):
+    return '#c63434' if pd.notna(x) and x<0 else '#16845a' if pd.notna(x) and x>0 else '#62748a'
+def pnl_style(x):
+    return f'color: {pnl_color(x)}; font-weight: 650'
+def pnl_table(df):
+    cols=[c for c in df.columns if c.endswith(' P&L') or c.endswith(' CM %')]
+    return df.style.map(pnl_style,subset=cols) if cols else df
+def donut(value,label):
+    # A revenue-achievement ring is capped visually at 100%; printed value remains exact.
+    known=pd.notna(value) and math.isfinite(float(value))
+    pct=max(0,min(100,float(value))) if known else 0
+    color='#159a88' if known and value>=100 else '#427db1'
+    shown=f'{value:.1f}%' if known else '—'
+    return f"""<div style="text-align:center;flex:1;min-width:100px"><div style="width:106px;height:106px;margin:8px auto;background:conic-gradient({color} 0% {pct}%,#e6ecf1 {pct}% 100%);border-radius:50%;display:grid;place-items:center"><div style="width:78px;height:78px;background:var(--background-color,#fff);border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:18px">{html.escape(shown)}</div></div><small>{html.escape(label)} achievement</small></div>"""
+def lender_cards(frame,level,modes,sort_mode,ascending,clickable=True):
+    summaries=[(str(name),stats(v)) for name,v in frame.groupby(level,sort=True)]
+    def key(pair):
+        x=pair[1][sort_mode+' P&L']
+        return (pd.isna(x), (float(x) if ascending else -float(x)) if pd.notna(x) else 0,pair[0])
+    summaries.sort(key=key)
+    for i in range(0,len(summaries),3):
+        cols=st.columns(3)
+        for col,(name,s) in zip(cols,summaries[i:i+3]):
+            with col.container(border=True):
+                if clickable:
+                    st.button(name,key='lender_detail_'+name,use_container_width=True,
+                              on_click=open_lender,args=(name,),help='Open the full bucket detail view')
+                else:
+                    st.markdown('**'+html.escape(name)+'**')
+                st.markdown('<div style="display:flex;gap:6px;justify-content:center;flex-wrap:wrap">'+''.join(donut(s[m+' achievement %'],m) for m in modes)+'</div>',unsafe_allow_html=True)
+                st.markdown('**Target:** '+money(s['Target revenue'])+'  \n**Finance cost:** '+money(s['Total finance cost']))
+                for m in modes:
+                    gap='Current gap revenue' if m=='Current' else 'Gap revenue'
+                    p=s[m+' P&L']; icon='🔴' if pd.notna(p) and p<0 else '🟢' if pd.notna(p) else '⚪'
+                    st.markdown(f"**{m} revenue:** {money(s[m+' revenue'])}  \n**{m} gap:** {money(s[gap])}")
+                    st.markdown(f"<div style=\"font-weight:700;color:{pnl_color(p)}\">{html.escape(m)} P&amp;L: {html.escape(money(p))} · CM {html.escape(num(s[m+' CM %'],'%'))}</div>",unsafe_allow_html=True)
+                if s['Cost reconciled rows']<s['Allocations']:st.caption('Some finance costs are missing; P&L uses reconciled rows only.')
+def open_lender(name):
+    state.drill_lender=name
+def close_lender():
+    state.pop('drill_lender',None)
 
 @st.fragment(run_every=300)
 def dashboard():
@@ -158,6 +202,25 @@ def dashboard():
     if bucket!='All buckets':d=d[d.Bucket==bucket]
     if d.empty:st.info('No matching allocations.');return
     s=stats(d)
+    sort_l,sort_r=st.columns(2)
+    sort_mode=sort_l.selectbox('Sort P&L by',modes,index=0,key='sort_basis') if view=='Both' else view
+    order=sort_r.selectbox('Lender / bucket order',['Loss accounts first','Profit accounts first'],key='sort_order')
+    ascending=order=='Loss accounts first'
+    if state.get('drill_lender'):
+        selected=state.drill_lender
+        detail=d[d.Lender==selected]
+        st.button('← Back to lenders',on_click=close_lender,key='back_lenders')
+        if detail.empty:
+            st.info('The selected lender is outside the current filters. Go back or change the filters.');return
+        st.header(selected+' — Bucket performance')
+        sm=stats(detail)
+        for col,(label,val) in zip(st.columns(2+2*len(modes)),[('Target',money(sm['Target revenue'])),('Finance cost',money(sm['Total finance cost']))]+[(m+' revenue',money(sm[m+' revenue'])) for m in modes]+[(m+' P&L',money(sm[m+' P&L'])) for m in modes]):
+            col.metric(label,val)
+        lender_cards(detail,'Bucket',modes,sort_mode,ascending,clickable=False)
+        with st.expander('Finance cost components for this lender'):
+            cost_table=pd.DataFrame({'Cost component':list(COST_FIELDS),'Amount (₹)':[sm[k] for k in COST_FIELDS]})
+            st.dataframe(cost_table.round(2),hide_index=True,use_container_width=True)
+        return
     def cards(items):
         for col,(label,value) in zip(st.columns(len(items)),items):col.metric(label,value)
     def grouped(k):return pd.DataFrame([{k:name,**stats(v)} for name,v in d.groupby(k)])
@@ -186,25 +249,22 @@ def dashboard():
             x,y=st.columns([4,1]);x.write(f"{row.Lender} · {row.Bucket}");y.write(money(row['_gap']))
             st.progress(float(row['_gap']/top['_gap'].max()))
     st.subheader('02  Profit & Loss (P&L)')
-    cards([('Total finance cost',money(s['Total finance cost'])),('Finance cost coverage',f"{s['Cost rows']}/{s['Allocations']}")])
-    cards([(m+' P&L',money(s[m+' P&L'])) for m in modes]+[(m+' CM %',num(s[m+' CM %'],'%')) for m in modes])
+    cards([('Total finance cost',money(s['Total finance cost']))])
+    for col,(m,k) in zip(st.columns(2*len(modes)),[(m,k) for m in modes for k in (' P&L',' CM %')]):
+        value=s[m+k];shown=money(value) if k==' P&L' else num(value,'%')
+        col.markdown(f'<div style="padding:14px;border:1px solid #dce5ec;border-radius:14px"><small>{html.escape(m+k)}</small><br><span style="font-size:28px;font-weight:700;color:{pnl_color(value)}">{html.escape(shown)}</span></div>',unsafe_allow_html=True)
     st.caption('P&L = selected revenue − Finance cost. CM % = P&L ÷ selected revenue × 100. P&L and CM use only allocations with corresponding revenue and reconciled cost; no missing cost treated as zero.')
-    l,r=st.columns([1,1.25])
-    with l.container(border=True):
-        st.subheader('Finance cost breakdown')
-        cost_table=pd.DataFrame({'Cost component':list(COST_FIELDS),'Amount (₹)':[s[k] for k in COST_FIELDS]})
-        cost_table['Share %']=100*cost_table['Amount (₹)']/s['Total finance cost'] if s['Total finance cost'] and pd.notna(s['Total finance cost']) else float('nan')
-        st.dataframe(cost_table.round(2),hide_index=True,use_container_width=True)
-        st.bar_chart(cost_table.set_index('Cost component')['Amount (₹)']/1e5,x_label='Cost component',y_label='₹ lakh',horizontal=True,height=280)
-    with r.container(border=True):
-        st.subheader('Segment P&L')
+    st.subheader('Lender performance')
+    st.caption('Select a lender by name to open its full-screen-style bucket detail. Sort by P&L to prioritize losses.')
+    lender_cards(d,'Lender',modes,sort_mode,ascending)
+    with st.expander('P&L by POD or lender'):
         pgroup=st.radio('P&L level',['POD','Lender'],horizontal=True,key='pnl_group')
         p=grouped(pgroup)
-        pkeys=[pgroup,'Total finance cost']+[k for m in modes for k in (m+' revenue',m+' P&L',m+' CM %')]+['Cost rows','Allocations']
-        st.dataframe(p[pkeys].round(2),hide_index=True,use_container_width=True,height=320)
-        st.bar_chart(p.set_index(pgroup)[[m+' P&L' for m in modes]]/1e5,stack=False,y_label='₹ lakh',height=250)
+        pkeys=[pgroup,'Total finance cost']+[k for m in modes for k in (m+' revenue',m+' P&L',m+' CM %')]
+        st.dataframe(pnl_table(p[pkeys].sort_values(sort_mode+' P&L',ascending=ascending).round(2)),hide_index=True,use_container_width=True,height=320)
     if s['Cost reconciled rows']<s['Allocations']:
-        with st.expander(f"{s['Allocations']-s['Cost reconciled rows']} allocations without reconciled finance cost"):
+        st.warning('Some allocations have missing or unreconciled finance costs; their P&L is not counted.')
+        with st.expander('Allocations without reconciled finance cost'):
             st.dataframe(d.loc[~d['Cost reconciled'],TEXT_COLS+[m+' revenue' for m in modes]+['Total finance cost']],hide_index=True,use_container_width=True)
     st.subheader('03  Manpower & productivity')
     if view=='Both':
@@ -227,10 +287,10 @@ def dashboard():
         sortkey='Current gap revenue' if view=='Current' else 'Gap revenue'
         rkeys=['Target revenue',view+' revenue',sortkey,view+' achievement %']
         fkeys=['Allocated FTE',view+' required FTE',view+' FTE gap',view+' revenue / FTE']
-    keys=textcols+rkeys+list(COST_FIELDS)+['Total finance cost']+[k for m in modes for k in (m+' P&L',m+' CM %')]+['Cost rows','Allocations']+fkeys
+    keys=textcols+rkeys+list(COST_FIELDS)+['Total finance cost']+[k for m in modes for k in (m+' P&L',m+' CM %')]+fkeys
     out=out[keys].sort_values(sortkey,ascending=False).round(2)
     st.caption('All money values in rupees. Missing values are blank, not zero.')
-    st.dataframe(out,hide_index=True,use_container_width=True,height=500)
+    st.dataframe(pnl_table(out),hide_index=True,use_container_width=True,height=500)
     csv=out.copy()
     for col in textcols:csv[col]=csv[col].map(lambda v:"'"+v if str(v).lstrip().startswith(('=','+','-','@')) else v)
     st.download_button('Export filtered CSV',csv.to_csv(index=False).encode('utf-8-sig'),'Revenue_PnL_'+view+'_'+level+'.csv','text/csv',on_click='ignore')
